@@ -243,7 +243,7 @@ export default function UsersPage() {
                 <label className="text-sm font-medium text-zinc-400 block mb-2">Novo PIN do Caixa (mín. 4 dígitos)</label>
                 <div className="relative">
                   <input
-                    type={showCashierPin ? 'text' : 'password'}
+                    type="text" data-pin-mask={showCashierPin ? undefined : "true"} autoComplete="off" data-lpignore="true" data-1p-ignore="true" data-form-type="other" inputMode="numeric"
                     value={cashierPin}
                     onChange={e => setCashierPin(e.target.value.replace(/\D/g, '').slice(0, 8))}
                     placeholder="••••"
@@ -259,7 +259,7 @@ export default function UsersPage() {
               <div>
                 <label className="text-sm font-medium text-zinc-400 block mb-2">Confirmar PIN do Caixa</label>
                 <input
-                  type={showCashierPin ? 'text' : 'password'}
+                  type="text" data-pin-mask={showCashierPin ? undefined : "true"} autoComplete="off" data-lpignore="true" data-1p-ignore="true" data-form-type="other" inputMode="numeric"
                   value={confirmCashierPin}
                   onChange={e => setConfirmCashierPin(e.target.value.replace(/\D/g, '').slice(0, 8))}
                   placeholder="••••"
@@ -311,7 +311,7 @@ export default function UsersPage() {
                 <label className="text-sm font-medium text-zinc-400 block mb-2">Novo PIN (mín. 4 dígitos)</label>
                 <div className="relative">
                   <input
-                    type={showPin ? 'text' : 'password'}
+                    type="text" data-pin-mask={showPin ? undefined : "true"} autoComplete="off" data-lpignore="true" data-1p-ignore="true" data-form-type="other" inputMode="numeric"
                     value={discountPin}
                     onChange={e => setDiscountPin(e.target.value.replace(/\D/g, '').slice(0, 8))}
                     placeholder="••••"
@@ -327,7 +327,7 @@ export default function UsersPage() {
               <div>
                 <label className="text-sm font-medium text-zinc-400 block mb-2">Confirmar PIN</label>
                 <input
-                  type={showPin ? 'text' : 'password'}
+                  type="text" data-pin-mask={showPin ? undefined : "true"} autoComplete="off" data-lpignore="true" data-1p-ignore="true" data-form-type="other" inputMode="numeric"
                   value={confirmPin}
                   onChange={e => setConfirmPin(e.target.value.replace(/\D/g, '').slice(0, 8))}
                   placeholder="••••"

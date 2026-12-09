@@ -17,13 +17,15 @@ export class DanfeService {
     private readonly fiscalLogger: FiscalLoggerService,
   ) {}
 
-  private async getTenantConfig() {
+  private async getTenantConfig(requireCert = true) {
     const context = this.tenantContext.get();
     const tenant = await this.heartPrisma.tenant.findUnique({
       where: { id: context.tenantId },
     });
     if (!tenant) throw new NotFoundException('Tenant não encontrado no Heart');
-    if (!tenant.certPfx) throw new BadRequestException('Tenant sem certificado configurado');
+    if (requireCert && !tenant.certPfx) {
+      throw new BadRequestException('Tenant sem certificado configurado');
+    }
 
     return {
       empresa: {
@@ -34,7 +36,7 @@ export class DanfeService {
         csc: tenant.nfceCsc,
         idCsc: tenant.nfceIdCsc,
       },
-      certPfxBase64: Buffer.from(tenant.certPfx).toString('base64'),
+      certPfxBase64: tenant.certPfx ? Buffer.from(tenant.certPfx).toString('base64') : '',
       certSenha: tenant.certSenha,
     };
   }
@@ -126,10 +128,10 @@ export class DanfeService {
     return { status: 'success', data: result };
   }
 
-  async gerarDanfe(saleId: string) {
+  async gerarDanfe(saleId: string, options?: { paperWidth?: number }) {
     const context = this.tenantContext.get();
     const tenantPrisma = await this.tenantManager.getTenantClient(context.tenantId, context.databaseUrl);
-    const config = await this.getTenantConfig();
+    const config = await this.getTenantConfig(false);
 
     const sale = await tenantPrisma.sale.findUnique({ where: { id: saleId } });
     if (!sale) throw new NotFoundException('Venda não encontrada');
@@ -138,15 +140,42 @@ export class DanfeService {
     const payload = {
       empresa: config.empresa,
       xml: sale.nfceXml,
+      paperWidth: options?.paperWidth || 80,
+      cancelada: sale.nfceStatus === 'cancelada',
     };
 
     const correlationId = `danfe_${saleId}_${Date.now()}`;
     const result = await this.phpService.post('/gerar-danfe', payload, correlationId);
+    const pdfBase64 = result?.pdfBase64 || result?.pdf;
 
-    if (result.status === 'sucesso' && result.pdf) {
-      return result.pdf; // Base64
+    if ((result?.status === 'ok' || result?.status === 'sucesso') && pdfBase64) {
+      const label = sale.nfceNumero
+        ? `danfe_nfce_${sale.nfceNumero}`
+        : `danfe_${saleId.slice(0, 8)}`;
+      return {
+        pdfBase64,
+        filename: `${label}.pdf`,
+      };
     }
 
-    throw new BadGatewayException(`Falha ao gerar DANFE: ${result.mensagem}`);
+    throw new BadGatewayException(`Falha ao gerar DANFE: ${result?.mensagem || 'resposta inválida do serviço fiscal'}`);
+  }
+
+  async getXml(saleId: string) {
+    const context = this.tenantContext.get();
+    const tenantPrisma = await this.tenantManager.getTenantClient(context.tenantId, context.databaseUrl);
+
+    const sale = await tenantPrisma.sale.findUnique({
+      where: { id: saleId },
+      select: { id: true, nfceXml: true, nfceChave: true, nfceNumero: true },
+    });
+    if (!sale) throw new NotFoundException('Venda não encontrada');
+    if (!sale.nfceXml) throw new BadRequestException('Venda sem XML da NFC-e');
+
+    const baseName = sale.nfceChave || (sale.nfceNumero ? `nfce_${sale.nfceNumero}` : saleId);
+    return {
+      xml: sale.nfceXml,
+      filename: `${baseName}-nfe.xml`,
+    };
   }
 }

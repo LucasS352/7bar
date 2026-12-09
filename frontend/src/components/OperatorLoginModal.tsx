@@ -165,7 +165,7 @@ export function OperatorLoginModal({ onSuccess, onClose, isReauth = false }: Ope
             <div className="space-y-3">
               <label className="text-sm font-bold text-zinc-400 mb-1 block text-center">Digite seu PIN (4-6 dígitos)</label>
               <input
-                type="password"
+                type="text" autoComplete="off" data-pin-mask="true" data-lpignore="true" data-1p-ignore="true" data-form-type="other" inputMode="numeric"
                 autoFocus
                 value={pin}
                 onChange={e => {

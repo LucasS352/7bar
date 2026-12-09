@@ -1,14 +1,21 @@
 import { useState, useEffect, useCallback } from 'react';
 import { api } from '@/lib/api';
+import { fetchTenantMe } from '@/lib/tenant-client';
 import { toast } from 'sonner';
 import {
   ReceiptText, Search, Download, Mail, ArrowLeft, Filter,
   CheckCircle2, XCircle, AlertTriangle, FileText, RefreshCw,
   Eye, X, Calendar, ChevronLeft, ChevronRight, Loader2, ShieldCheck,
   TrendingUp, BarChart3, Building2, Package, Banknote, CreditCard,
-  QrCode, User, Layers, Info
+  QrCode, User, Layers, Info, Printer
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
+import {
+  printSaleReceipt,
+  openOfficialDanfePdf,
+  downloadSaleXml,
+  type PrintableTenantConfig,
+} from '@/lib/receipt-printer';
 
 interface FiscalSummary {
   periodo: { startDate: string | null; endDate: string | null };
@@ -60,6 +67,11 @@ interface FiscalSale {
   nfceSerie: number | null;
   nfceChave: string | null;
   nfceProtocolo: string | null;
+  nfceQrcode?: string | null;
+  nfceUrlChave?: string | null;
+  nfceAmbiente?: number | null;
+  nfceAutorizadaEm?: string | null;
+  hasXml?: boolean;
   nfceStatus: 'autorizada' | 'cancelada' | 'rejeitada' | 'nao_emitida' | 'pendente';
   nfceMotivoRejeicao: string | null;
   total: number;
@@ -108,6 +120,7 @@ export default function FiscalManagementPage() {
   const [accountingEmail, setAccountingEmail] = useState<string>('');
   const [sendingEmail, setSendingEmail] = useState<boolean>(false);
   const [exportingZip, setExportingZip] = useState<boolean>(false);
+  const [tenantConfig, setTenantConfig] = useState<PrintableTenantConfig | null>(null);
 
   // ── Calcular datas com base no preset selecionado ──────────────────────────
   const applyPreset = useCallback((preset: 'today' | 'month' | 'last_month' | 'custom') => {
@@ -134,7 +147,47 @@ export default function FiscalManagementPage() {
     applyPreset('month');
     const savedEmail = localStorage.getItem('accounting_email') || '';
     if (savedEmail) setAccountingEmail(savedEmail);
+    fetchTenantMe().then(setTenantConfig).catch(console.error);
   }, [applyPreset]);
+
+  const handlePrintThermal = (sale: FiscalSale) => {
+    printSaleReceipt(
+      {
+        id: sale.id,
+        createdAt: sale.createdAt,
+        operatorName: sale.operatorName,
+        subtotal: Number(sale.total || 0) + Number(sale.discount || 0),
+        discount: Number(sale.discount || 0),
+        total: Number(sale.total || 0),
+        items: (sale.itemsDetail || []).map((item, idx) => ({
+          code: String(idx + 1).padStart(3, '0'),
+          name: item.name,
+          unit: 'UN',
+          quantity: Number(item.quantity || 0),
+          priceUnit: Number(item.priceUnit || 0),
+          subtotal: Number(item.subtotal || 0),
+        })),
+        payments: (sale.payments || []).map((p) => ({
+          method: p.method,
+          value: Number(p.value || 0),
+        })),
+        customerCpf: sale.consumidorCpf,
+        customerName: sale.consumidorNome,
+        emitirNfce: true,
+        nfceStatus: sale.nfceStatus,
+        nfceNumero: sale.nfceNumero,
+        nfceSerie: sale.nfceSerie,
+        nfceChave: sale.nfceChave,
+        nfceProtocolo: sale.nfceProtocolo,
+        nfceQrcode: sale.nfceQrcode,
+        nfceUrlChave: sale.nfceUrlChave,
+        nfceAmbiente: sale.nfceAmbiente,
+        nfceAutorizadaEm: sale.nfceAutorizadaEm,
+      },
+      tenantConfig,
+      { isReprint: true },
+    );
+  };
 
   // ── Buscar Resumo Fiscal ───────────────────────────────────────────────────
   const fetchSummary = useCallback(async () => {
@@ -672,6 +725,26 @@ export default function FiscalManagementPage() {
                         >
                           <Eye size={14} />
                         </button>
+                        {(sale.nfceStatus === 'autorizada' || sale.nfceStatus === 'cancelada') && (
+                          <>
+                            <button
+                              onClick={() => handlePrintThermal(sale)}
+                              className="p-1.5 bg-zinc-800 hover:bg-zinc-700 text-blue-300 rounded-lg transition-colors"
+                              title="Imprimir Cupom 80mm (DANFE NFC-e)"
+                            >
+                              <Printer size={14} />
+                            </button>
+                            {sale.hasXml !== false && (
+                              <button
+                                onClick={() => openOfficialDanfePdf(sale.id, { mode: 'preview', filename: `danfe_nfce_${sale.nfceNumero || sale.id.slice(0, 8)}.pdf` })}
+                                className="p-1.5 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/20 rounded-lg transition-colors"
+                                title="Visualizar / Baixar DANFE PDF Oficial"
+                              >
+                                <Download size={14} />
+                              </button>
+                            )}
+                          </>
+                        )}
                         {sale.nfceStatus === 'autorizada' && (
                           <button
                             onClick={() => setCancelModalSale(sale)}
@@ -846,10 +919,44 @@ export default function FiscalManagementPage() {
               </div>
             </div>
 
-            <div className="p-4 border-t border-zinc-800 bg-zinc-950 flex items-center justify-end gap-3">
+            <div className="p-4 border-t border-zinc-800 bg-zinc-950 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {(selectedSale.nfceStatus === 'autorizada' || selectedSale.nfceStatus === 'cancelada') && (
+                  <>
+                    <button
+                      onClick={() => handlePrintThermal(selectedSale)}
+                      className="bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/30 text-blue-300 px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5"
+                    >
+                      <Printer size={14} /> Imprimir Cupom 80mm
+                    </button>
+                    {selectedSale.hasXml !== false && (
+                      <>
+                        <button
+                          onClick={() => openOfficialDanfePdf(selectedSale.id, { mode: 'preview', filename: `danfe_nfce_${selectedSale.nfceNumero || selectedSale.id.slice(0, 8)}.pdf` })}
+                          className="bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/30 text-emerald-300 px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5"
+                        >
+                          <FileText size={14} /> Ver DANFE PDF
+                        </button>
+                        <button
+                          onClick={() => openOfficialDanfePdf(selectedSale.id, { mode: 'download', filename: `danfe_nfce_${selectedSale.nfceNumero || selectedSale.id.slice(0, 8)}.pdf` })}
+                          className="bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5"
+                        >
+                          <Download size={14} /> Baixar PDF
+                        </button>
+                        <button
+                          onClick={() => downloadSaleXml(selectedSale.id, `${selectedSale.nfceChave || `nfce_${selectedSale.nfceNumero || selectedSale.id}`}-nfe.xml`)}
+                          className="bg-zinc-800 hover:bg-zinc-700 text-zinc-200 px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5"
+                        >
+                          <Download size={14} /> Baixar XML
+                        </button>
+                      </>
+                    )}
+                  </>
+                )}
+              </div>
               <button
                 onClick={() => setSelectedSale(null)}
-                className="bg-zinc-800 hover:bg-zinc-700 text-white px-4 py-2 rounded-xl text-xs font-bold"
+                className="bg-zinc-800 hover:bg-zinc-700 text-white px-4 py-2 rounded-xl text-xs font-bold ml-auto"
               >
                 Fechar
               </button>

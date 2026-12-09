@@ -1165,7 +1165,7 @@ export function CloseRegisterModal({
                   Digite o PIN do Caixa ou do Gerente
                 </label>
                 <input
-                  type="password"
+                  type="text" autoComplete="off" data-pin-mask="true" data-lpignore="true" data-1p-ignore="true" data-form-type="other" inputMode="numeric"
                   autoFocus
                   value={cashierPinInput}
                   onChange={e => setCashierPinInput(e.target.value.replace(/\D/g, '').slice(0, 8))}

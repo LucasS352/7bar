@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { api } from '@/lib/api';
+import { fetchTenantMe } from '@/lib/tenant-client';
 import { createClientUuid } from '@/lib/client-id';
 import { getFullUrl } from '@/lib/getFullUrl';
 import { toast } from 'sonner';
@@ -9,6 +10,12 @@ import {
   Info, Printer, Download, ChevronDown
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
+import {
+  printSaleReceipt,
+  openOfficialDanfePdf,
+  downloadSaleXml,
+  type PrintableTenantConfig,
+} from '@/lib/receipt-printer';
 
 // ─── Tipos ──────────────────────────────────────────────────────────────────
 interface Product {
@@ -83,10 +90,12 @@ export default function AjusteFiscalPage() {
   const [transmissionPhase, setTransmissionPhase] = useState<TransmissionPhase>('idle');
   const [saleResult, setSaleResult] = useState<any>(null);
   const [nfceError, setNfceError] = useState<string | null>(null);
+  const [tenantConfig, setTenantConfig] = useState<PrintableTenantConfig | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
+    fetchTenantMe().then(setTenantConfig).catch(console.error);
     return () => {
       mountedRef.current = false;
       if (pollTimerRef.current) {
@@ -312,15 +321,55 @@ export default function AjusteFiscalPage() {
   };
 
   // ── Download XML ───────────────────────────────────────────────────────────
-  const handleDownloadXml = () => {
-    if (!saleResult?.nfceXml) { toast.error('XML não disponível.'); return; }
-    const blob = new Blob([saleResult.nfceXml], { type: 'application/xml' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `nfce_ajuste_${saleResult.nfceNumero || 'sem_numero'}.xml`;
-    a.click();
-    URL.revokeObjectURL(url);
+  const handleDownloadXml = async () => {
+    if (!saleResult?.id) return;
+    if (saleResult?.nfceXml) {
+      const blob = new Blob([saleResult.nfceXml], { type: 'application/xml' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `nfce_ajuste_${saleResult.nfceNumero || 'sem_numero'}.xml`;
+      a.click();
+      URL.revokeObjectURL(url);
+      return;
+    }
+    await downloadSaleXml(saleResult.id, `nfce_ajuste_${saleResult.nfceNumero || 'sem_numero'}.xml`);
+  };
+
+  // ── Imprimir Cupom 80mm (DANFE NFC-e) ─────────────────────────────────────
+  const handlePrintCupom = () => {
+    if (!saleResult?.id) return;
+    printSaleReceipt(
+      {
+        id: saleResult.id,
+        createdAt: saleResult.createdAt || new Date().toISOString(),
+        subtotal,
+        discount: discountValue,
+        total,
+        items: items.map((item, idx) => ({
+          code: item.product.shortCode || String(idx + 1).padStart(3, '0'),
+          name: item.product.name,
+          unit: item.product.unit || 'UN',
+          quantity: item.quantity,
+          priceUnit: item.priceUnit,
+          subtotal: Number((item.quantity * item.priceUnit).toFixed(2)),
+        })),
+        payments: [{ method: 'dinheiro', value: total }],
+        customerCpf: customerCpf || null,
+        customerName: customerName || null,
+        emitirNfce: true,
+        nfceStatus: saleResult.nfceStatus,
+        nfceNumero: saleResult.nfceNumero,
+        nfceSerie: saleResult.nfceSerie,
+        nfceChave: saleResult.nfceChave,
+        nfceProtocolo: saleResult.nfceProtocolo,
+        nfceQrcode: saleResult.nfceQrcode,
+        nfceUrlChave: saleResult.nfceUrlChave,
+        nfceAmbiente: saleResult.nfceAmbiente,
+        nfceAutorizadaEm: saleResult.nfceAutorizadaEm,
+      },
+      tenantConfig,
+    );
   };
 
   // ── Formatar CPF ───────────────────────────────────────────────────────────
@@ -742,25 +791,28 @@ export default function AjusteFiscalPage() {
                 </div>
               )}
 
-              <div className="flex gap-2">
-                {saleResult.nfceXml && (
-                  <button
-                    onClick={handleDownloadXml}
-                    className="flex-1 bg-zinc-800 hover:bg-zinc-700 text-white py-2.5 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 transition-colors"
-                  >
-                    <Download size={15} /> Baixar XML
-                  </button>
-                )}
-                {saleResult.nfceUrl && (
-                  <a
-                    href={saleResult.nfceUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="flex-1 bg-zinc-800 hover:bg-zinc-700 text-white py-2.5 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 transition-colors"
-                  >
-                    <Printer size={15} /> DANFE
-                  </a>
-                )}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={handlePrintCupom}
+                  className="bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/30 text-emerald-300 py-2.5 px-3 rounded-xl font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <Printer size={14} /> Cupom 80mm
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openOfficialDanfePdf(saleResult.id, { mode: 'preview', filename: `danfe_nfce_${saleResult.nfceNumero || saleResult.id.slice(0, 8)}.pdf` })}
+                  className="bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 py-2.5 px-3 rounded-xl font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <FileSpreadsheet size={14} /> DANFE PDF
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadXml}
+                  className="bg-zinc-800 hover:bg-zinc-700 text-white py-2.5 px-3 rounded-xl font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <Download size={14} /> Baixar XML
+                </button>
               </div>
             </div>
           )}

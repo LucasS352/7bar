@@ -11,6 +11,7 @@ export interface NfceResultado {
   numero?: number;
   xml?: string;
   qrcode?: string;
+  urlChave?: string;
   codRejeicao?: string;
   motivoRejeicao?: string;
 }

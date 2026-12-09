@@ -133,7 +133,9 @@ class NfceEmissor
                 $xmlAutorizado = $xmlAssinado; // fallback
             }
 
-            $qrcode = $this->gerarQrCodeUrl($make, $empresa, $nota, $nProt, $amb);
+            $supl = $this->extractInfNFeSupl($xmlAutorizado) ?: $this->extractInfNFeSupl($xmlAssinado);
+            $qrcode = !empty($supl['qrCode']) ? $supl['qrCode'] : $this->gerarQrCodeUrl($chave, $amb);
+            $urlChave = !empty($supl['urlChave']) ? $supl['urlChave'] : $this->getConsultaBaseUrl($amb);
 
             return [
                 'status'    => 'autorizada',
@@ -142,6 +144,7 @@ class NfceEmissor
                 'numero'    => (int) $nota['numero'],
                 'xml'       => $xmlAutorizado,
                 'qrcode'    => $qrcode,
+                'urlChave'  => $urlChave,
             ];
         }
 
@@ -416,13 +419,42 @@ class NfceEmissor
         }
     }
 
-    private function gerarQrCodeUrl(Make $make, array $empresa, array $nota, string $nProt, int $amb): string
+    private function extractInfNFeSupl(string $xml): ?array
     {
-        $base = $amb === 1
+        if (empty($xml)) {
+            return null;
+        }
+        $prev = libxml_use_internal_errors(true);
+        try {
+            $sxml = simplexml_load_string($xml);
+            if ($sxml === false) {
+                return null;
+            }
+            $supl = $sxml->NFe->infNFeSupl ?? $sxml->infNFeSupl ?? null;
+            if ($supl === null) {
+                return null;
+            }
+            return [
+                'qrCode'   => trim((string) ($supl->qrCode ?? '')),
+                'urlChave' => trim((string) ($supl->urlChave ?? '')),
+            ];
+        } finally {
+            libxml_clear_errors();
+            libxml_use_internal_errors($prev);
+        }
+    }
+
+    private function getConsultaBaseUrl(int $amb): string
+    {
+        return $amb === 1
             ? 'https://www.nfce.fazenda.sp.gov.br/consulta'
             : 'https://www.homologacao.nfce.fazenda.sp.gov.br/consulta';
+    }
 
-        return $base . '?chNFe=' . ($nota['chave'] ?? '');
+    private function gerarQrCodeUrl(string $chave, int $amb): string
+    {
+        $base = $this->getConsultaBaseUrl($amb);
+        return $chave !== '' ? "{$base}?chNFe={$chave}" : $base;
     }
 
     private function parseResponse(string $response): array

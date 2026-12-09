@@ -14,9 +14,13 @@ import type { OfflineSale, OfflineSalePayment } from '@/lib/db';
 import { submitDurableCheckout } from '@/lib/durable-checkout';
 import { withSaleOperationLock } from '@/lib/sale-operation-lock';
 import { sendCheckout } from '@/lib/checkout-api';
-import { escapeHtml } from '@/lib/escape-html';
 import {
-  CreditCard, Banknote, QrCode, X, Loader2, Plus, Trash2, Delete,
+  printSaleReceipt,
+  openOfficialDanfePdf,
+  type PrintableReceiptSale,
+} from '@/lib/receipt-printer';
+import {
+  CreditCard, Banknote, QrCode, X, Loader2, Plus, Trash2, Delete, Download,
   ShoppingBag, Receipt, CheckCircle2, XCircle, Clock, ChevronDown, ChevronUp, User, WifiOff, Tag, Lock, Printer, Settings2, UtensilsCrossed, Search
 } from 'lucide-react';
 
@@ -286,139 +290,29 @@ export function PaymentModal({ isOpen, onClose, onLeaveComanda, isOnline, onPend
     return false;
   });
 
-  // ── Impressão de cupom 80mm ────────────────────────────────────────────
-  const printReceipt = (
-    saleData: Record<string, unknown>,
-    submittedPayments?: Array<{ method: string; label?: string; value: number; given: number }>,
-    useVariablePricing = false,
-  ) => {
-    const now = new Date();
-    const dateStr = now.toLocaleDateString('pt-BR');
-    const timeStr = now.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+  // ── Snapshot da venda finalizada para impressão (inclusive após polling NFC-e) ──
+  const lastSaleSnapshotRef = useRef<PrintableReceiptSale | null>(null);
+  const autoPrintedRef = useRef(false);
+  const autoPrintRef = useRef(autoPrint);
+  autoPrintRef.current = autoPrint;
+  const tenantConfigRef = useRef(tenantConfig);
+  tenantConfigRef.current = tenantConfig;
 
-    const companyName = tenantConfig?.name || tenantConfig?.razaoSocial || 'Estabelecimento';
-    const cnpj        = tenantConfig?.cnpj  || '';
-    const address     = tenantConfig?.address || tenantConfig?.endereco || '';
-    const phone       = tenantConfig?.phone  || tenantConfig?.telefone  || '';
-    const footerMsg   = tenantConfig?.receiptFooter || 'Obrigado pela preferência! Volte sempre!';
-
-    const itemsHtml = items.map((item, idx) => {
-      const unitPrice = useVariablePricing
-        ? (variablePrices[item.cartKey] ?? variablePrices[item.id] ?? item.effectivePriceSell ?? Number(item.priceSell))
-        : (item.effectivePriceSell ?? Number(item.priceSell));
-      const lineSub = Math.round(unitPrice * item.quantity * 100) / 100;
-      return `
-      <div class="item">
-        <div class="item-header">
-          <span class="item-num">${String(idx + 1).padStart(2, '0')}</span>
-          <span class="item-name">${escapeHtml(item.name)}</span>
-          <span class="item-total">R$ ${lineSub.toFixed(2)}</span>
-        </div>
-        <div class="item-detail">
-          ${item.quantity} UN x R$ ${Number(unitPrice).toFixed(2)}
-        </div>
-      </div>
-    `;
-    }).join('');
-
-    const receiptPayments = submittedPayments || payments;
-    const paymentsHtml = receiptPayments.map(p => {
-      const displayLabel = p.label || METHOD_NAMES[p.method] || p.method;
-      return `
-      <div class="payment-row">
-        <span>${escapeHtml(displayLabel)}</span>
-        <span>R$ ${p.value.toFixed(2)}</span>
-      </div>
-    `;
-    }).join('');
-
-    const changeVal = receiptPayments
-      .filter(p => p.method === 'dinheiro')
-      .reduce((acc, p) => acc + Math.max(0, p.given - p.value), 0);
-
-    const printedTotal = Number(saleData.total ?? effectiveTotal);
-
-    const receiptHtml = `<!DOCTYPE html>
-<html lang="pt-BR">
-<head>
-  <meta charset="UTF-8" />
-  <title>Cupom</title>
-  <style>
-    * { margin: 0; padding: 0; box-sizing: border-box; }
-    @page { size: 80mm auto; margin: 4mm 3mm; }
-    body {
-      font-family: 'Courier New', Courier, monospace;
-      font-size: 15px;
-      font-weight: normal;
-      width: 75mm;
-      color: #000;
-      background: #fff;
-      line-height: 1.4;
-    }
-    .center  { text-align: center; }
-    .bold    { font-weight: bold; }
-    .divider { border-top: 1px dashed #000; margin: 7px 0; }
-    .header  { text-align: center; margin-bottom: 7px; }
-    .header .company { font-size: 19px; font-weight: bold; text-transform: uppercase; line-height: 1.2; }
-    .header .subtitle { font-size: 13px; font-weight: normal; margin-top: 2px; }
-    .meta { display: flex; justify-content: space-between; font-size: 13.5px; margin: 4px 0; font-weight: normal; }
-    .label-row { text-align: center; font-weight: bold; font-size: 16px; margin: 6px 0; letter-spacing: 1px; }
-    .item { margin: 6px 0; }
-    .item-header { display: flex; justify-content: space-between; font-weight: bold; font-size: 15px; }
-    .item-num   { min-width: 24px; font-weight: bold; }
-    .item-name  { flex: 1; margin: 0 5px; word-break: break-word; font-weight: bold; }
-    .item-total { white-space: nowrap; font-weight: bold; }
-    .item-detail { font-size: 13px; font-weight: normal; color: #000; padding-left: 26px; margin-top: 2px; }
-    .totals { margin-top: 6px; }
-    .totals-row { display: flex; justify-content: space-between; margin: 4px 0; font-size: 15px; font-weight: normal; }
-    .totals-row.grand { font-size: 19px; font-weight: bold; margin-top: 6px; }
-    .payment-row { display: flex; justify-content: space-between; margin: 4px 0; font-size: 15px; font-weight: normal; }
-    .change-row  { display: flex; justify-content: space-between; font-weight: bold; font-size: 17px; margin-top: 5px; }
-    .footer { text-align: center; font-size: 13px; font-weight: normal; margin-top: 10px; line-height: 1.4; }
-    @media print {
-      html, body { width: 80mm; }
-    }
-  </style>
-</head>
-<body>
-  <div class="header">
-    <div class="company">${escapeHtml(companyName)}</div>
-    ${cnpj    ? `<div class="subtitle">CNPJ: ${escapeHtml(cnpj)}</div>` : ''}
-    ${address ? `<div class="subtitle">${escapeHtml(address)}</div>`  : ''}
-    ${phone   ? `<div class="subtitle">Tel: ${escapeHtml(phone)}</div>` : ''}
-  </div>
-  <div class="divider"></div>
-  <div class="label-row">CUPOM NÃO FISCAL</div>
-  <div class="meta"><span>${escapeHtml(dateStr)} ${escapeHtml(timeStr)}</span><span>Venda #${escapeHtml(String(saleData.id || '—').slice(0, 8))}</span></div>
-  <div class="meta"><span>Operador: ${escapeHtml(operator?.name || user?.name || 'Operador')}</span></div>
-  <div class="divider"></div>
-  ${itemsHtml}
-  <div class="divider"></div>
-  <div class="totals">
-    <div class="totals-row"><span>SUBTOTAL:</span><span>R$ ${total.toFixed(2)}</span></div>
-    ${ effectiveTotal < total ? `<div class="totals-row"><span>DESCONTO:</span><span>-R$ ${discountValue.toFixed(2)}</span></div>` : '' }
-    <div class="totals-row grand"><span>TOTAL:</span><span>R$ ${printedTotal.toFixed(2)}</span></div>
-  </div>
-  <div class="divider"></div>
-  ${paymentsHtml}
-  ${ changeVal > 0 ? `<div class="change-row"><span>TROCO:</span><span>R$ ${changeVal.toFixed(2)}</span></div>` : '' }
-  <div class="divider"></div>
-  <div class="footer">${escapeHtml(footerMsg)}</div>
-  <br/><br/>
-</body>
-</html>`;
-
-    const printWin = window.open('', '_blank', 'width=340,height=600,toolbar=0,menubar=0,scrollbars=0');
-    if (!printWin) { toast.error('Popup bloqueado. Permita pop-ups para imprimir.'); return; }
-    printWin.document.open();
-    printWin.document.write(receiptHtml);
-    printWin.document.close();
-    printWin.onload = () => {
-      setTimeout(() => {
-        printWin.print();
-        setTimeout(() => printWin.close(), 800);
-      }, 50);
+  const getPrintableSale = (overrides?: Record<string, unknown>): PrintableReceiptSale | null => {
+    const base = lastSaleSnapshotRef.current;
+    if (!base && !overrides) return null;
+    const merged = { ...(base || {}), ...(overrides || {}) } as PrintableReceiptSale & Record<string, unknown>;
+    return {
+      ...merged,
+      customerCpf: (merged.customerCpf ?? merged.consumidorCpf ?? null) as string | null,
+      customerName: (merged.customerName ?? merged.consumidorNome ?? null) as string | null,
     };
+  };
+
+  const handlePrintCurrentSale = (overrides?: Record<string, unknown>) => {
+    const printable = getPrintableSale(overrides);
+    if (!printable) return;
+    printSaleReceipt(printable, tenantConfigRef.current);
   };
 
 
@@ -431,6 +325,8 @@ export function PaymentModal({ isOpen, onClose, onLeaveComanda, isOnline, onPend
       setPayments([]); setMethod('dinheiro'); setInputValue('');
       setPayMode('simple'); setShowConsumerForm(false); setCustomerCpf(''); setCustomerName('');
       setSaleResult(null); setNfcePolling(false); setSavedOffline(false);
+      lastSaleSnapshotRef.current = null;
+      autoPrintedRef.current = false;
       setDiscountValue(0); setDiscountPinInput(''); setPinVerified(false); setPendingDiscountStr('');
       setSelectedOperatorId(''); setAdvancedOpen(false);
       if (!isNfceEnabled) setAutoNfce(false);
@@ -623,9 +519,19 @@ export function PaymentModal({ isOpen, onClose, onLeaveComanda, isOnline, onPend
         if (!destroyed && !isFinished) {
           const status: NfceStatus = res.data.nfceStatus as NfceStatus;
           setSaleResult(prev => ({ ...prev, ...res.data }));
+          if (lastSaleSnapshotRef.current) {
+            lastSaleSnapshotRef.current = {
+              ...lastSaleSnapshotRef.current,
+              ...res.data,
+            };
+          }
           if (status === 'autorizada' || status === 'rejeitada' || status === 'nao_emitida') {
             isFinished = true;
             setNfcePolling(false);
+            if ((status === 'autorizada' || status === 'nao_emitida') && autoPrintRef.current && !autoPrintedRef.current) {
+              autoPrintedRef.current = true;
+              setTimeout(() => handlePrintCurrentSale(res.data), 200);
+            }
             return; // encerra o ciclo
           }
         }
@@ -920,16 +826,74 @@ export function PaymentModal({ isOpen, onClose, onLeaveComanda, isOnline, onPend
         hasModifiers: Boolean(i.modifiers?.length),
       }));
 
+      const savedChange = finalPayments
+        .filter(p => p.method === 'dinheiro')
+        .reduce((acc, p) => acc + Math.max(0, p.given - p.value), 0);
+
+      const getSnapshotUnitPrice = (item: typeof items[number]) =>
+        isVariablePricingActive
+          ? (variablePrices[item.cartKey] ?? variablePrices[item.id] ?? Number(item.effectivePriceSell ?? item.priceSell))
+          : Number(item.effectivePriceSell ?? item.priceSell);
+
+      const variableSubtotal = items.reduce(
+        (acc, item) => acc + getSnapshotUnitPrice(item) * Number(item.quantity),
+        0,
+      );
+
+      lastSaleSnapshotRef.current = {
+        id: String((res.data as any)?.id || operationId),
+        createdAt: (res.data as any)?.createdAt || new Date().toISOString(),
+        operatorName: operator?.name || user?.name || 'Operador',
+        subtotal: isVariablePricingActive ? variableSubtotal : total,
+        discount: discountValue,
+        total: Number((res.data as any)?.total ?? (isVariablePricingActive ? variableSubtotal - discountValue : effectiveTotal)),
+        change: savedChange,
+        items: items.map((i, idx) => {
+          const unitPrice = getSnapshotUnitPrice(i);
+          return {
+            code: i.shortCode || String(idx + 1).padStart(3, '0'),
+            name: i.name,
+            unit: 'UN',
+            quantity: Number(i.quantity),
+            priceUnit: unitPrice,
+            subtotal: Number((unitPrice * Number(i.quantity)).toFixed(2)),
+          };
+        }),
+        payments: finalPayments.map(p => ({
+          method: p.method,
+          label: p.label,
+          value: p.value,
+          troco: Math.max(0, p.given - p.value),
+        })),
+        customerCpf: customerCpf || null,
+        customerName: customerName || null,
+        emitirNfce: Boolean((res.data as any)?.emitirNfce ?? (actualMode === 'nfce' && !isConsumo)),
+        nfceStatus: (res.data as any)?.nfceStatus ?? null,
+        nfceNumero: (res.data as any)?.nfceNumero ?? null,
+        nfceSerie: (res.data as any)?.nfceSerie ?? null,
+        nfceChave: (res.data as any)?.nfceChave ?? null,
+        nfceProtocolo: (res.data as any)?.nfceProtocolo ?? null,
+        nfceQrcode: (res.data as any)?.nfceQrcode ?? null,
+        nfceUrlChave: (res.data as any)?.nfceUrlChave ?? null,
+        nfceAmbiente: (res.data as any)?.nfceAmbiente ?? null,
+        nfceAutorizadaEm: (res.data as any)?.nfceAutorizadaEm ?? null,
+      };
+      autoPrintedRef.current = false;
+
       releaseOwnCart();
       setSaleResult(res.data);
       clearOwnCart();
       onSuccess?.(soldItemsSummary);
       useDemoMissionsStore.getState().completeMission('saleCompleted');
-      if (actualMode === 'nfce') { toast.info('NFC-e em processamento...', { duration: 3000 }); setNfcePolling(true); }
-      else toast.success('Venda finalizada!', { duration: 1500 });
-      // Impressão automática do cupom
-      if (autoPrint) {
-        setTimeout(() => printReceipt(res.data, finalPayments, Boolean(isVariablePricingActive)), 50);
+      if (actualMode === 'nfce' && !isConsumo) {
+        toast.info('NFC-e em processamento...', { duration: 3000 });
+        setNfcePolling(true);
+      } else {
+        toast.success('Venda finalizada!', { duration: 1500 });
+        if (autoPrint) {
+          autoPrintedRef.current = true;
+          setTimeout(() => handlePrintCurrentSale(res.data), 250);
+        }
       }
     } catch (err: unknown) {
       // Storage/lock/local failures are NOT successful contingency.
@@ -978,7 +942,7 @@ export function PaymentModal({ isOpen, onClose, onLeaveComanda, isOnline, onPend
               <Lock size={14} /> PIN do Gerente necessário
             </div>
             <input
-              type="password"
+              type="text" autoComplete="off" data-pin-mask="true" data-lpignore="true" data-1p-ignore="true" data-form-type="other" inputMode="numeric"
               value={discountPinInput}
               onChange={e => setDiscountPinInput(e.target.value.replace(/\D/g, '').slice(0, 8))}
               onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); handleVerifyDiscountPin(); } }}
@@ -1075,10 +1039,33 @@ export function PaymentModal({ isOpen, onClose, onLeaveComanda, isOnline, onPend
                 {status === 'autorizada' && (
                   <div className="space-y-4">
                     <div className="w-20 h-20 rounded-full bg-emerald-500/10 border-2 border-emerald-500/30 flex items-center justify-center mx-auto"><CheckCircle2 className="text-emerald-400" size={40} /></div>
-                    <h3 className="text-2xl font-bold text-emerald-400">NFC-e Autorizada! ✓</h3>
+                    <div>
+                      <h3 className="text-2xl font-bold text-emerald-400">NFC-e Autorizada! ✓</h3>
+                      {Boolean(saleResult.nfceNumero) && (
+                        <p className="text-xs text-zinc-400 font-mono mt-1">
+                          NFC-e nº {String(saleResult.nfceNumero)} · Série {String(saleResult.nfceSerie || 1)}
+                        </p>
+                      )}
+                    </div>
                     <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-4 text-left space-y-2">
                       <p className="text-xs text-zinc-500 font-mono break-all"><span className="text-zinc-400 font-semibold">Chave: </span>{saleResult.nfceChave as string}</p>
                       <p className="text-xs text-zinc-500 font-mono"><span className="text-zinc-400 font-semibold">Protocolo: </span>{saleResult.nfceProtocolo as string}</p>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => handlePrintCurrentSale(saleResult)}
+                        className="py-2.5 px-3 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/30 text-emerald-300 text-xs font-bold flex items-center justify-center gap-1.5 transition"
+                      >
+                        <Printer size={15} /> Imprimir Cupom 80mm
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openOfficialDanfePdf(String(saleResult.id), { mode: 'preview', filename: `danfe_nfce_${String(saleResult.nfceNumero || String(saleResult.id).slice(0, 8))}.pdf` })}
+                        className="py-2.5 px-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition"
+                      >
+                        <Download size={15} /> DANFE PDF Oficial
+                      </button>
                     </div>
                   </div>
                 )}
@@ -1108,6 +1095,13 @@ export function PaymentModal({ isOpen, onClose, onLeaveComanda, isOnline, onPend
                         <p className="text-emerald-400 font-bold text-xl">Troco: R$ {change.toFixed(2)}</p>
                       </div>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => handlePrintCurrentSale(saleResult)}
+                      className="w-full py-2.5 px-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-200 text-xs font-bold flex items-center justify-center gap-1.5 transition"
+                    >
+                      <Printer size={15} /> Imprimir Comprovante
+                    </button>
                   </div>
                 )}
               </>
@@ -1117,6 +1111,13 @@ export function PaymentModal({ isOpen, onClose, onLeaveComanda, isOnline, onPend
                 <h3 className="text-2xl font-bold text-white">Venda Finalizada!</h3>
                 <p className="text-zinc-400">Total cobrado: <span className="text-white font-bold">R$ {Number(saleResult.total).toFixed(2)}</span></p>
                 {change > 0 && <div className="bg-emerald-500/10 border border-emerald-500/20 rounded-xl p-4"><p className="text-emerald-400 font-bold text-xl">Troco: R$ {change.toFixed(2)}</p></div>}
+                <button
+                  type="button"
+                  onClick={() => handlePrintCurrentSale(saleResult)}
+                  className="w-full py-2.5 px-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-200 text-xs font-bold flex items-center justify-center gap-1.5 transition"
+                >
+                  <Printer size={15} /> Imprimir Comprovante
+                </button>
               </div>
             )}
           </div>

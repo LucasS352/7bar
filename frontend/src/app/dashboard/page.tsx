@@ -4,7 +4,7 @@ import axios from 'axios';
 import { api } from '@/lib/api';
 import { fetchTenantMe } from '@/lib/tenant-client';
 import { useAuthStore } from '@/store/auth';
-import { escapeHtml } from '@/lib/escape-html';
+import { printSaleReceipt, openOfficialDanfePdf } from '@/lib/receipt-printer';
 import { ReemitNfceModal } from '@/components/ReemitNfceModal';
 import { PeriodReportModal } from '@/components/PeriodReportModal';
 import { 
@@ -64,14 +64,16 @@ type SaleItem = {
   quantity: number;
   priceUnit: number;
   subtotal: number;
+  unit?: string;
   productName?: string;
-  product?: { name: string } | null;
+  product?: { name: string; shortCode?: string | null; unit?: string | null } | null;
 };
 
 type Payment = {
   method: string;
   label?: string;
   value: number;
+  troco?: number;
 };
 
 type Sale = {
@@ -80,6 +82,8 @@ type Sale = {
   discount: number;
   status: string;
   cancelReason?: string | null;
+  consumidorCpf?: string | null;
+  consumidorNome?: string | null;
   operator?: { name: string } | null;
   total: number;
   createdAt: string;
@@ -88,8 +92,16 @@ type Sale = {
   emitirNfce: boolean;
   nfceStatus: string | null;
   nfceNumero: number | null;
+  nfceSerie?: number | null;
+  nfceChave?: string | null;
+  nfceProtocolo?: string | null;
+  nfceQrcode?: string | null;
+  nfceUrlChave?: string | null;
+  nfceAmbiente?: number | null;
+  nfceAutorizadaEm?: string | null;
   nfceCodRejeicao?: string | null;
   nfceMotivoRejeicao?: string | null;
+  hasXml?: boolean;
   operatorId?: string;
   cashRegisterId?: string;
 };
@@ -401,6 +413,14 @@ export default function SalesDashboard() {
               ...s,
               nfceStatus: fresh.nfceStatus ?? s.nfceStatus,
               nfceNumero: fresh.nfceNumero ?? s.nfceNumero,
+              nfceSerie: fresh.nfceSerie ?? s.nfceSerie,
+              nfceChave: fresh.nfceChave ?? s.nfceChave,
+              nfceProtocolo: fresh.nfceProtocolo ?? s.nfceProtocolo,
+              nfceQrcode: fresh.nfceQrcode ?? s.nfceQrcode,
+              nfceUrlChave: fresh.nfceUrlChave ?? s.nfceUrlChave,
+              nfceAmbiente: fresh.nfceAmbiente ?? s.nfceAmbiente,
+              nfceAutorizadaEm: fresh.nfceAutorizadaEm ?? s.nfceAutorizadaEm,
+              hasXml: fresh.hasXml ?? s.hasXml,
               nfceCodRejeicao: fresh.nfceCodRejeicao ?? s.nfceCodRejeicao,
               nfceMotivoRejeicao: fresh.nfceMotivoRejeicao ?? s.nfceMotivoRejeicao,
             } : s;
@@ -482,121 +502,46 @@ export default function SalesDashboard() {
     }
   };
 
-  // ── Impressão de cupom 80mm ────────────────────────────────────────────
+  // ── Impressão de cupom 80mm (DANFE NFC-e quando autorizada) ────────────
   const printReceipt = (sale: Sale) => {
-    const saleDate = new Date(sale.createdAt);
-    const dateStr = saleDate.toLocaleDateString('pt-BR');
-    const timeStr = saleDate.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
-
-    const companyName = tenantConfig?.name || tenantConfig?.razaoSocial || 'Estabelecimento';
-    const cnpj        = tenantConfig?.cnpj  || '';
-    const address     = tenantConfig?.address || tenantConfig?.endereco || '';
-    const phone       = tenantConfig?.phone  || tenantConfig?.telefone  || '';
-    const footerMsg   = tenantConfig?.receiptFooter || 'Obrigado pela preferência! Volte sempre!';
-
-    const itemsHtml = sale.items.map((item, idx) => `
-      <div class="item">
-        <div class="item-header">
-          <span class="item-num">${String(idx + 1).padStart(2, '0')}</span>
-          <span class="item-name">${escapeHtml(item.product?.name || item.productName || 'Desconhecido')}</span>
-          <span class="item-total">R$ ${Number(item.subtotal || 0).toFixed(2)}</span>
-        </div>
-        <div class="item-detail">
-          ${item.quantity} UN x R$ ${Number(item.priceUnit || 0).toFixed(2)}
-        </div>
-      </div>
-    `).join('');
-
-    const paymentsHtml = sale.payments.map(p => `
-      <div class="payment-row">
-        <span>${escapeHtml({ dinheiro: 'DINHEIRO', pix: 'PIX', credito: 'CRÉDITO', debito: 'DÉBITO' }[p.method] || p.method.toUpperCase())}</span>
-        <span>R$ ${Number(p.value || 0).toFixed(2)}</span>
-      </div>
-    `).join('');
-
-    const subtotalVal = Number(sale.subtotal || sale.total || 0);
-    const discountVal = Number(sale.discount || 0);
-    const totalVal    = Number(sale.total || 0);
-
-    const receiptHtml = `<!DOCTYPE html>
-<html lang="pt-BR">
-<head>
-  <meta charset="UTF-8" />
-  <title>Cupom</title>
-  <style>
-    * { margin: 0; padding: 0; box-sizing: border-box; }
-    @page { size: 80mm auto; margin: 4mm 3mm; }
-    body {
-      font-family: 'Courier New', Courier, monospace;
-      font-size: 15px;
-      font-weight: normal;
-      width: 75mm;
-      color: #000;
-      background: #fff;
-      line-height: 1.4;
-    }
-    .center  { text-align: center; }
-    .bold    { font-weight: bold; }
-    .divider { border-top: 1px dashed #000; margin: 7px 0; }
-    .header  { text-align: center; margin-bottom: 7px; }
-    .header .company { font-size: 19px; font-weight: bold; text-transform: uppercase; line-height: 1.2; }
-    .header .subtitle { font-size: 13px; font-weight: normal; margin-top: 2px; }
-    .meta { display: flex; justify-content: space-between; font-size: 13.5px; margin: 4px 0; font-weight: normal; }
-    .label-row { text-align: center; font-weight: bold; font-size: 16px; margin: 6px 0; letter-spacing: 1px; }
-    .item { margin: 6px 0; }
-    .item-header { display: flex; justify-content: space-between; font-weight: bold; font-size: 15px; }
-    .item-num   { min-width: 24px; font-weight: bold; }
-    .item-name  { flex: 1; margin: 0 5px; word-break: break-word; font-weight: bold; }
-    .item-total { white-space: nowrap; font-weight: bold; }
-    .item-detail { font-size: 13px; font-weight: normal; color: #000; padding-left: 26px; margin-top: 2px; }
-    .totals { margin-top: 6px; }
-    .totals-row { display: flex; justify-content: space-between; margin: 4px 0; font-size: 15px; font-weight: normal; }
-    .totals-row.grand { font-size: 19px; font-weight: bold; margin-top: 6px; }
-    .payment-row { display: flex; justify-content: space-between; margin: 4px 0; font-size: 15px; font-weight: normal; }
-    .footer { text-align: center; font-size: 13px; font-weight: normal; margin-top: 10px; line-height: 1.4; }
-    @media print {
-      html, body { width: 80mm; }
-    }
-  </style>
-</head>
-<body>
-  <div class="header">
-    <div class="company">${escapeHtml(companyName)}</div>
-    ${cnpj    ? `<div class="subtitle">CNPJ: ${escapeHtml(cnpj)}</div>` : ''}
-    ${address ? `<div class="subtitle">${escapeHtml(address)}</div>`  : ''}
-    ${phone   ? `<div class="subtitle">Tel: ${escapeHtml(phone)}</div>` : ''}
-  </div>
-  <div class="divider"></div>
-  <div class="label-row">REIMPRESSÃO DE CUPOM</div>
-  <div class="meta"><span>${escapeHtml(dateStr)} ${escapeHtml(timeStr)}</span><span>Venda #${escapeHtml(sale.id.slice(0, 8))}</span></div>
-  <div class="meta"><span>Operador: ${escapeHtml(sale.operator?.name || 'Operador')}</span></div>
-  <div class="divider"></div>
-  ${itemsHtml}
-  <div class="divider"></div>
-  <div class="totals">
-    <div class="totals-row"><span>SUBTOTAL:</span><span>R$ ${subtotalVal.toFixed(2)}</span></div>
-    ${ discountVal > 0 ? `<div class="totals-row"><span>DESCONTO:</span><span>-R$ ${discountVal.toFixed(2)}</span></div>` : '' }
-    <div class="totals-row grand"><span>TOTAL:</span><span>R$ ${totalVal.toFixed(2)}</span></div>
-  </div>
-  <div class="divider"></div>
-  ${paymentsHtml}
-  <div class="divider"></div>
-  <div class="footer">${escapeHtml(footerMsg)}</div>
-  <br/><br/>
-</body>
-</html>`;
-
-    const printWin = window.open('', '_blank', 'width=340,height=600,toolbar=0,menubar=0,scrollbars=0');
-    if (!printWin) { toast.error('Popup bloqueado. Permita pop-ups para imprimir.'); return; }
-    printWin.document.open();
-    printWin.document.write(receiptHtml);
-    printWin.document.close();
-    printWin.onload = () => {
-      setTimeout(() => {
-        printWin.print();
-        setTimeout(() => printWin.close(), 800);
-      }, 300);
-    };
+    printSaleReceipt(
+      {
+        id: sale.id,
+        createdAt: sale.createdAt,
+        operatorName: sale.operator?.name || 'Operador',
+        subtotal: Number(sale.subtotal || sale.total || 0),
+        discount: Number(sale.discount || 0),
+        total: Number(sale.total || 0),
+        items: (sale.items || []).map((item, idx) => ({
+          code: item.product?.shortCode || String(idx + 1).padStart(3, '0'),
+          name: item.product?.name || item.productName || 'Desconhecido',
+          unit: item.unit || item.product?.unit || 'UN',
+          quantity: Number(item.quantity || 0),
+          priceUnit: Number(item.priceUnit || 0),
+          subtotal: Number(item.subtotal || 0),
+        })),
+        payments: (sale.payments || []).map((p) => ({
+          method: p.method,
+          label: p.label,
+          value: Number(p.value || 0),
+          troco: Number(p.troco || 0),
+        })),
+        customerCpf: sale.consumidorCpf,
+        customerName: sale.consumidorNome,
+        emitirNfce: sale.emitirNfce,
+        nfceStatus: sale.nfceStatus,
+        nfceNumero: sale.nfceNumero,
+        nfceSerie: sale.nfceSerie,
+        nfceChave: sale.nfceChave,
+        nfceProtocolo: sale.nfceProtocolo,
+        nfceQrcode: sale.nfceQrcode,
+        nfceUrlChave: sale.nfceUrlChave,
+        nfceAmbiente: sale.nfceAmbiente,
+        nfceAutorizadaEm: sale.nfceAutorizadaEm,
+      },
+      tenantConfig,
+      { isReprint: true },
+    );
   };
 
   // --- Renderização de Dados ---
@@ -1336,10 +1281,19 @@ export default function SalesDashboard() {
                       <button
                         onClick={() => printReceipt(sale)}
                         className="text-zinc-400 hover:text-blue-400 p-1.5 rounded-lg bg-zinc-800/50 hover:bg-zinc-850 border border-zinc-700 transition-colors"
-                        title="Reimprimir Cupom"
+                        title={sale.nfceStatus === 'autorizada' ? 'Imprimir DANFE NFC-e (80mm)' : 'Reimprimir Cupom'}
                       >
                         <Printer size={16} />
                       </button>
+                      {(sale.nfceStatus === 'autorizada' || sale.nfceStatus === 'cancelada') && sale.hasXml !== false && (
+                        <button
+                          onClick={() => openOfficialDanfePdf(sale.id, { mode: 'preview', filename: `danfe_nfce_${sale.nfceNumero || sale.id.slice(0, 8)}.pdf` })}
+                          className="text-zinc-400 hover:text-emerald-400 p-1.5 rounded-lg bg-zinc-800/50 hover:bg-zinc-850 border border-zinc-700 transition-colors"
+                          title="Baixar / Visualizar DANFE PDF Oficial"
+                        >
+                          <Download size={16} />
+                        </button>
+                      )}
                       {!isCancelled && (
                         <button
                           onClick={() => handleCancelSale(sale)}
@@ -1407,10 +1361,19 @@ export default function SalesDashboard() {
                     <button
                       onClick={() => printReceipt(sale)}
                       className="text-zinc-400 hover:text-blue-400 p-1 rounded bg-zinc-800 hover:bg-zinc-750 border border-zinc-700 transition-colors"
-                      title="Reimprimir Cupom"
+                      title={sale.nfceStatus === 'autorizada' ? 'Imprimir DANFE NFC-e (80mm)' : 'Reimprimir Cupom'}
                     >
                       <Printer size={12} className="m-0.5" />
                     </button>
+                    {(sale.nfceStatus === 'autorizada' || sale.nfceStatus === 'cancelada') && sale.hasXml !== false && (
+                      <button
+                        onClick={() => openOfficialDanfePdf(sale.id, { mode: 'preview', filename: `danfe_nfce_${sale.nfceNumero || sale.id.slice(0, 8)}.pdf` })}
+                        className="text-zinc-400 hover:text-emerald-400 p-1 rounded bg-zinc-800 hover:bg-zinc-750 border border-zinc-700 transition-colors"
+                        title="DANFE PDF Oficial"
+                      >
+                        <Download size={12} className="m-0.5" />
+                      </button>
+                    )}
 
                     {!isCancelled && (
                       <button

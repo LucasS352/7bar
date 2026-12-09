@@ -19,6 +19,7 @@ import {
   computeSaleFingerprint,
   isSaleIdentityConflict,
 } from './sales-idempotency.helper';
+import { resolveNfceUrls } from '../fiscal/nfce-xml.helper';
 
 /** Mapa de método de pagamento → tPag SEFAZ (Tabela 5.4) */
 const TPAG_MAP: Record<string, string> = {
@@ -1233,6 +1234,22 @@ export class SalesService {
     await prisma.sale.update({ where: { id: saleId }, data });
   }
 
+  private formatSaleWithNfceUrls(sale: any, hasXmlOverride?: boolean) {
+    const { nfceXml, ...rest } = sale;
+    const urls = resolveNfceUrls({
+      nfceQrcode: sale.nfceQrcode,
+      nfceXml,
+      nfceChave: sale.nfceChave,
+    });
+    return {
+      ...rest,
+      nfceQrcode: urls.nfceQrcode,
+      nfceUrlChave: urls.nfceUrlChave,
+      nfceAmbiente: urls.nfceAmbiente,
+      hasXml: hasXmlOverride ?? Boolean(nfceXml),
+    };
+  }
+
   async findAll(page = 1, limit = 50, startDate?: string, endDate?: string, view?: string) {
     const prisma = await this.getPrisma();
     const skip = (page - 1) * limit;
@@ -1258,21 +1275,29 @@ export class SalesService {
           cancelReason: true,
           total: true,
           createdAt: true,
+          consumidorCpf: true,
+          consumidorNome: true,
           emitirNfce: true,
           nfceStatus: true,
           nfceNumero: true,
+          nfceSerie: true,
+          nfceChave: true,
+          nfceProtocolo: true,
+          nfceQrcode: true,
+          nfceAutorizadaEm: true,
           nfceCodRejeicao: true,
           nfceMotivoRejeicao: true,
           operatorId: true,
           cashRegisterId: true,
           operator: { select: { name: true } },
-          payments: { select: { method: true, label: true, value: true } },
+          payments: { select: { method: true, label: true, value: true, troco: true } },
           items: {
             select: {
               id: true,
               quantity: true,
               priceUnit: true,
               subtotal: true,
+              unit: true,
               productName: true,
               product: { select: { name: true } },
             },
@@ -1283,8 +1308,40 @@ export class SalesService {
         take: limit,
       });
 
+      const nfceIds = data
+        .filter((s: any) => s.nfceChave || s.nfceStatus === 'autorizada' || s.nfceStatus === 'cancelada')
+        .map((s: any) => s.id);
+      const incompleteQrIds = data
+        .filter((s: any) => s.nfceChave && (!s.nfceQrcode || String(s.nfceQrcode).trim().endsWith('?chNFe=')))
+        .map((s: any) => s.id);
+
+      const [xmlPresenceRows, xmlPatchRows] = await Promise.all([
+        nfceIds.length > 0
+          ? prisma.sale.findMany({
+              where: { id: { in: nfceIds }, nfceXml: { not: null } },
+              select: { id: true },
+            })
+          : Promise.resolve([]),
+        incompleteQrIds.length > 0
+          ? prisma.sale.findMany({
+              where: { id: { in: incompleteQrIds }, nfceXml: { not: null } },
+              select: { id: true, nfceXml: true },
+            })
+          : Promise.resolve([]),
+      ]);
+
+      const xmlIdSet = new Set<string>(xmlPresenceRows.map((r: any) => String(r.id)));
+      const xmlPatchMap = new Map<string, string | null>(
+        xmlPatchRows.map((r: any) => [String(r.id), r.nfceXml ?? null] as [string, string | null]),
+      );
+
       return {
-        data,
+        data: data.map((s: any) =>
+          this.formatSaleWithNfceUrls(
+            { ...s, nfceXml: xmlPatchMap.get(s.id) ?? null },
+            xmlIdSet.has(s.id),
+          ),
+        ),
         meta: {
           total: data.length,
           page,
@@ -1310,7 +1367,7 @@ export class SalesService {
     ]);
 
     return {
-      data,
+      data: data.map((s) => this.formatSaleWithNfceUrls(s)),
       meta: {
         total,
         page,
@@ -1341,7 +1398,7 @@ export class SalesService {
     ]);
 
     return {
-      data,
+      data: data.map((s) => this.formatSaleWithNfceUrls(s)),
       meta: {
         total,
         page,
@@ -1353,7 +1410,7 @@ export class SalesService {
   /** Retorna apenas os campos de status NFC-e — usado pelo polling do frontend */
   async getNfceStatus(saleId: string) {
     const prisma = await this.getPrisma();
-    return prisma.sale.findUnique({
+    const sale = await prisma.sale.findUnique({
       where: { id: saleId },
       select: {
         id: true,
@@ -1363,11 +1420,14 @@ export class SalesService {
         nfceChave: true,
         nfceProtocolo: true,
         nfceQrcode: true,
+        nfceXml: true,
         nfceAutorizadaEm: true,
         nfceCodRejeicao: true,
         nfceMotivoRejeicao: true,
       },
     });
+    if (!sale) return null;
+    return this.formatSaleWithNfceUrls(sale);
   }
 
   /** Emissão manual / Reemissão de NFC-e para vendas já salvas */
@@ -2090,35 +2150,47 @@ export class SalesService {
     const sales = await this.computeFiscalDetailsForSales(prisma, rawSales);
 
     return {
-      data: sales.map(s => ({
-        id: s.id,
-        nfceNumero: s.nfceNumero,
-        nfceSerie: s.nfceSerie,
-        nfceChave: s.nfceChave,
-        nfceProtocolo: s.nfceProtocolo,
-        nfceStatus: s.nfceStatus || 'nao_emitida',
-        nfceMotivoRejeicao: s.nfceMotivoRejeicao,
-        total: Number(s.fiscalTotal),
-        fullSaleTotal: Number(s.total),
-        discount: Number(s.discount),
-        source: s.source,
-        consumidorCpf: s.consumidorCpf,
-        consumidorNome: s.consumidorNome,
-        createdAt: s.createdAt,
-        operatorName: s.operator?.name || 'Sistema',
-        payments: (s.payments || []).map((p: any) => ({
-          method: p.method,
-          value: Number(p.value),
-        })),
-        itemsCount: s.fiscalItems.length,
-        itemsSummary: s.fiscalItems.slice(0, 3).map((i: any) => `${Number(i.quantity)}x ${i.productName}`).join(', ') + (s.fiscalItems.length > 3 ? '...' : ''),
-        itemsDetail: s.fiscalItems.map((i: any) => ({
-          name: i.productName,
-          quantity: Number(i.quantity),
-          priceUnit: Number(i.priceUnit),
-          subtotal: Number(i.subtotal),
-        })),
-      })),
+      data: sales.map(s => {
+        const urls = resolveNfceUrls({
+          nfceQrcode: s.nfceQrcode,
+          nfceXml: s.nfceXml,
+          nfceChave: s.nfceChave,
+        });
+        return {
+          id: s.id,
+          nfceNumero: s.nfceNumero,
+          nfceSerie: s.nfceSerie,
+          nfceChave: s.nfceChave,
+          nfceProtocolo: s.nfceProtocolo,
+          nfceQrcode: urls.nfceQrcode,
+          nfceUrlChave: urls.nfceUrlChave,
+          nfceAmbiente: urls.nfceAmbiente,
+          nfceAutorizadaEm: s.nfceAutorizadaEm,
+          hasXml: Boolean(s.nfceXml),
+          nfceStatus: s.nfceStatus || 'nao_emitida',
+          nfceMotivoRejeicao: s.nfceMotivoRejeicao,
+          total: Number(s.fiscalTotal),
+          fullSaleTotal: Number(s.total),
+          discount: Number(s.discount),
+          source: s.source,
+          consumidorCpf: s.consumidorCpf,
+          consumidorNome: s.consumidorNome,
+          createdAt: s.createdAt,
+          operatorName: s.operator?.name || 'Sistema',
+          payments: (s.payments || []).map((p: any) => ({
+            method: p.method,
+            value: Number(p.value),
+          })),
+          itemsCount: s.fiscalItems.length,
+          itemsSummary: s.fiscalItems.slice(0, 3).map((i: any) => `${Number(i.quantity)}x ${i.productName}`).join(', ') + (s.fiscalItems.length > 3 ? '...' : ''),
+          itemsDetail: s.fiscalItems.map((i: any) => ({
+            name: i.productName,
+            quantity: Number(i.quantity),
+            priceUnit: Number(i.priceUnit),
+            subtotal: Number(i.subtotal),
+          })),
+        };
+      }),
       meta: {
         total,
         page,

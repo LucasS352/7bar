@@ -927,7 +927,7 @@ export function ComandaWorkspaceModal({
                   <label className="block text-[10px] font-bold uppercase tracking-wider text-zinc-400">
                     PIN do Caixa ou Gerente
                     <input
-                      type="password"
+                      type="text" autoComplete="off" data-pin-mask="true" data-lpignore="true" data-1p-ignore="true" data-form-type="other"
                       inputMode="numeric"
                       autoFocus
                       value={authorizationPin}
